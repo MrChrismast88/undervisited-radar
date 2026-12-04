@@ -1,330 +1,333 @@
-"""Undervisited Radar: rank the Roblox games most likely to break out.
+#!/usr/bin/env python3
+"""Undervisited Radar: rank the Roblox games most likely to pass 100,000 visits.
 
-Reads one snapshot ({"snapshot_date": ..., "games": [...]}) and writes
-{"ranked": [game ids]} -- at most 10 eligible games (visits < 25,000) the
-program expects to reach 100,000 visits within the 30 days after the
-snapshot, likeliest first.
+Reads one snapshot ({"snapshot_date": ..., "games": [...]}) and writes a
+ranked shortlist of at most 10 eligible game ids (visits < 25,000), likeliest
+first, as {"ranked": [...]}.
 
 How it ranks
 ------------
-Two independent signals are blended by within-snapshot percentile rank:
+Two independent signals are blended by percentile rank inside the snapshot:
 
-1. A logistic model fitted on the 12 public practice snapshots.  Its
-   features are the game's recent level, log-linear growth slopes (whole
-   window, last 7 days, and nonzero days only), favorites share, session
-   length, age, spike size, fit consistency, and launch trend; the fitted
-   weights, feature means and scales are baked in below.
-2. A structural forecaster: the recent daily level extrapolated 30 days
-   with the fitted growth rate (capped), boosted by favorites share and
-   session length, compared with the visits still needed to reach 100k.
+1. A logistic model on 31 per-game features (recent daily level, growth
+   ratios, trend slope, spike/consistency measures, favorites share, session
+   length, age and how far the game still is from 100k visits). Its weights
+   were fitted on the 12 public practice snapshots (L2-regularised logistic
+   regression, standardised features); the fitted constants are baked in
+   below, so the program needs no training data at run time.
+2. A structural forecaster: the game's mean daily visits over the last 7
+   days, projected 30 days forward at its recent growth rate (growth
+   estimated from the last-7-days / first-7-days ratio, capped at +10% a
+   day), boosted by a quality factor from its favorites share and average
+   session length, and compared with the visits still needed to reach
+   100,000.
 
-The week kind is read off the platform: the median, over eligible games,
-of (mean daily visits last 7 days) / (mean daily visits previous 7 days).
-When that median is below 0.95 the whole snapshot looks flat and no game
-clears a conservative bar, so the answer is an empty list -- the only way
-to pass a week where nothing breaks out.  Otherwise the list length
-follows the week kind (quiet 3, normal 7, viral 10), because extra picks
-past the number of breakouts only dilute the score.
+The blend is 90% logistic, 10% structural (percentile ranks).
 
-The program is deterministic (no randomness, no clock, no network) and
-runs in well under a second on a 340-game snapshot.  Standard library only.
+How many to list depends on the week kind, read off the data itself: the
+median over all games of (mean last 7 days) / (mean first 7 days). A weak
+week (ratio < 0.95) lists nothing, a flat week lists 3, a growing week 7,
+and a strongly growing week 10. A game only breaks out if visits plus its
+next 30 days reach 100,000, so listing fewer, surer picks beats padding
+the list when the week looks quiet.
+
+The program is deterministic (no randomness, no clock, no network), reads
+only the snapshot file it is given, and runs in well under a second on
+~340 games.
 """
 
 import json
 import math
 import os
-import statistics
 import sys
 
-# ---------------------------------------------------------------------------
-# Logistic model fitted on the 12 public practice snapshots (lam = 2.0).
-# Feature order matches FEATURES below; W holds the 30 weights plus bias.
-# ---------------------------------------------------------------------------
-W = [0.3952499911, 0.6745578079, 0.6912471807, 0.179940374, 0.6440503651,
-     0.1549501182, -0.1206262264, 0.3874682446, 0.4595323321, 0.3083417204,
-     -0.1463797327, 0.4277697024, -0.0088216564, 0.042696964, 0.189544433,
-     0.1680039827, -0.0364685051, 0.4958665175, -1.2646474031, 0.0079251348,
-     0.2179694443, 0.1368509371, 0.018073025, 0.3193363094, 0.4584817259,
-     -0.1212255536, -0.2080979921, 0.0052725057, 0.2509814185, 0.2078828425,
-     -5.9929732023]
-MU = [1.7738588416, 2.0531341412, 3.5005397248, 4.9713611853, 0.0163986565,
-      0.1085961703, 0.120374038, 0.2549759362, 0.05246721, 1.3898709677,
-      3.572774634, 0.8522580645, 1.1687246714, 0.2313689402, 0.127311828,
-      0.321135139, 7.4708e-06, 0.1983221542, 0.2187363274, 0.2109388196,
-      0.3217044973, 0.4668651444, 0.0097247823, 0.111808185, 0.0223655914,
-      0.001442843, 0.3604301075, 1.9759112185, -0.1535341676, -0.0355213889]
-SD = [0.8368409887, 0.6822803567, 0.5710929919, 0.0310419576, 0.1000961121,
-      0.2483953515, 0.1954854008, 0.6874921592, 0.0298469749, 0.7748135707,
-      1.5817431155, 0.2876971381, 1.6942604079, 0.9555127158, 0.3333219561,
-      0.8558422464, 0.0003601493, 0.1624699424, 0.2122107711, 0.6253404147,
-      0.8571112073, 0.1813222358, 0.0598768943, 0.7705431478, 0.1478694415,
-      0.1106819337, 0.480125239, 0.6751220586, 0.8367843067, 0.6823361695]
+# --------------------------------------------------------------------------
+# Fitted logistic model (trained on the 12 public practice snapshots).
+# Features, in order, are computed by _features() below; each is
+# standardised with MU/SD, weighted by W, and summed with B.
+# --------------------------------------------------------------------------
+W = [
+    -0.05187650059210955, 0.21387303694346643, 0.20632869134361856,
+    0.41113818263677154, -0.43902896469999675, -0.25822660871615755,
+    1.0680991794382018, 0.7024859722247683, 0.38441396725444926,
+    -0.050049625874805236, -0.11794065675974573, 0.3275848645102519,
+    -0.4908050915205465, 0.1372470640714869, -0.03468299361713659,
+    1.279808886327194, 0.27269309468205266, 0.27269309468205266,
+    -0.4972220373973416, -0.43916456393242886, 0.12547524336084895,
+    -0.2850620187958672, -0.36033800219699, -0.3516763503121796,
+    0.47363024330225156, -0.15355573169669473, 0.1754252023257025,
+    -0.28706705204639765, 0.32893276814734024, -0.8072661515876619,
+    0.12547524376583297,
+]
+MU = [
+    8.060290587825591, 11.44699286693362, 0.05246721000601697,
+    13.898709677419355, 3.6516849955654793, 97.71956989247312,
+    4.727516067341347, 4.7122287438902815, 4.624822707388187,
+    4.4453585731693, 4.5684409731119615, 4.351114780106765,
+    45918832566.976135, 4.504977960196628, 78244014338.82704,
+    1.9975883398809573, 0.12352616154429842, 0.12352616154429842,
+    2.882637871047855, 0.7400379318677391, 0.8522580645161291,
+    0.003642569119258689, 0.08560480026463932, 0.0999209721282265,
+    0.09108879761827865, 0.07099153306300209, 23.000469043023237,
+    0.8678214957649824, 0.24326563249030822, 0.2679569892473118,
+    11.931612903225806,
+]
+SD = [
+    1.3149902108839393, 0.07147594504097918, 0.02984697592663668,
+    7.7481357082019695, 1.4809064965449679, 130.0556922231588,
+    1.5710085796189392, 1.5461124289882393, 1.5022400161672882,
+    1.429476388314608, 1.6631567037646309, 1.809445394548303,
+    171400825210.48563, 9.464077523036357, 273038175987.00424,
+    2.5026273128470597, 0.20431918463770776, 0.20431918463770776,
+    2.5647921800201123, 0.7916489285275268, 0.2876971391497694,
+    0.00774698872613789, 0.1271338333290725, 0.16730097097372415,
+    0.1477235470021075, 0.080538136278236, 49.87395407209803,
+    0.8428996275822375, 0.1641382203230335, 0.4428950688894809,
+    4.027759935096771,
+]
+B = -5.282262423272693
 
-# Blend weight for the logistic percentile rank (1 - ALPHA for structural).
-ALPHA = 0.5
-# Median platform growth below this means "nothing breaks out": empty list.
-GATE = 0.95
-# List-length caps by week kind (median platform growth bands).
-CAP_QUIET = 3
-CAP_NORMAL = 7
-CAP_VIRAL = 10
-BAND_QUIET = 1.02
-BAND_NORMAL = 1.20
-
-
-def clip(x, lo, hi):
-    return lo if x < lo else hi if x > hi else x
-
-
-def loglin(values):
-    """Slope and intercept of log(max(v, 1)) against day index."""
-    n = len(values)
-    xs = list(range(n))
-    ys = [math.log(v if v > 1 else 1) for v in values]
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
-        return 0.0, my
-    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
-    return b, my - b * mx
+LOGIT_WEIGHT = 0.9  # blend: 90% logistic, 10% structural (percentile ranks)
+TARGET = 100000
+ELIGIBLE_BELOW = 25000
 
 
-def nonzero_fit(d):
-    """Log-linear slope over nonzero days only, plus residual std and
-    the fraction of nonzero steps that went up."""
-    idx = [i for i, v in enumerate(d) if v > 0]
-    if len(idx) < 2:
-        return 0.0, 0.0, 0.5
-    xs = idx
-    ys = [math.log(d[i]) for i in idx]
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
-        return 0.0, 0.0, 0.5
-    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
-    a = my - b * mx
-    resid = [y - (a + b * x) for x, y in zip(xs, ys)]
-    mean_r = sum(resid) / len(resid)
-    var = sum((r - mean_r) ** 2 for r in resid) / len(resid)
-    ups = 0
-    steps = 0
-    prev = None
-    for i in idx:
-        if prev is not None:
-            steps += 1
-            if d[i] > prev:
-                ups += 1
-        prev = d[i]
-    return b, math.sqrt(var), (ups / steps if steps else 0.5)
+def _mean(xs):
+    return sum(xs) / len(xs) if xs else 0.0
 
 
-def geo_sum(level, b, days=30):
-    """Sum of level * exp(b*t) for t = 1..days."""
-    if level <= 0:
+def _median(xs):
+    s = sorted(xs)
+    n = len(s)
+    if n == 0:
         return 0.0
-    g = math.exp(b)
-    if abs(g - 1.0) < 1e-9:
-        return level * days
-    return level * g * (g ** days - 1.0) / (g - 1.0)
+    mid = n // 2
+    if n % 2:
+        return s[mid]
+    return 0.5 * (s[mid - 1] + s[mid])
 
 
-def game_features(g, plat, case_med7, case_last):
-    """The 30 logistic features, in the order W/MU/SD expect."""
-    d = g["daily_visits"]
-    n = len(d)
-    nz = [v for v in d if v > 0]
-    last7 = sum(d[-7:]) / 7.0
-    first7 = sum(d[:7]) / 7.0
-    b14, _ = loglin(d)
-    b7, _ = loglin(d[-7:])
-    bnz, resid_std, up_frac = nonzero_fit(d)
-    med7 = statistics.median(d[-7:])
-    med3 = statistics.median(d[-3:])
-    med_prev = statistics.median(d[-7:-3]) if n >= 7 else med3
-    fav = g["favorites"] / g["visits"] if g["visits"] > 0 else 0.0
-    fav_c = min(fav, 0.2)
-    need = 100000 - g["visits"]
-    age = g["days_since_release"]
-    young = 1.0 if age <= 4 else 0.0
-    mean_nz = sum(nz) / len(nz) if nz else 0.0
-    first_nz = nz[0] if nz else 0
-    last_nz = nz[-1] if nz else 0
-    trend = math.log(clip(last_nz / max(1, first_nz), 0.2, 5.0)) if nz else 0.0
-    declining = 1.0 if nz and last_nz < 0.85 * first_nz else 0.0
+def _std(xs):
+    if not xs:
+        return 0.0
+    m = _mean(xs)
+    return math.sqrt(sum((x - m) ** 2 for x in xs) / len(xs))
+
+
+def _features(game, daily, visits):
+    """The 31 model features, in the same order as W/MU/SD."""
+    n = len(daily)
+    fav_share = game.get("favorites", 0) / max(visits, 1)
+    sess = float(game.get("avg_session_min", 0) or 0)
+    age = int(game.get("days_since_release", 1) or 1)
+    first7 = _mean(daily[:7]) if n >= 7 else _mean(daily)
+    last7 = _mean(daily[-7:])
+    last3 = _mean(daily[-3:])
+    mean_all = _mean(daily)
+    med3 = _median(daily[-3:])
+    med5 = _median(daily[-5:])
+    last1 = float(daily[-1]) if daily else 0.0
+    ratio = last7 / max(first7, 1e-9)
+    need = TARGET - visits
+    safe_need = max(need, 1)
+    # log-linear trend of log1p(daily) over the snapshot window
+    xs = list(range(n))
+    ys = [math.log1p(v) for v in daily]
+    xm = _mean(xs)
+    ym = _mean(ys)
+    denom = sum((x - xm) ** 2 for x in xs)
+    slope = (
+        sum((x - xm) * (y - ym) for x, y in zip(xs, ys)) / max(denom, 1e-9)
+        if n > 1
+        else 0.0
+    )
+    nz = sum(1 for v in daily if v > 0)
     return [
-        math.log10(med7 + 1),
-        math.log10(d[-1] + 1),
-        math.log10(g["visits"] + 1),
-        math.log10(need),
-        clip(bnz, -0.5, 0.6),
-        clip(b7, -0.6, 0.6),
-        clip(b14, -0.5, 0.6),
-        math.log(clip(last7 / first7, 0.1, 10.0)) if first7 > 0 else 0.0,
-        fav_c,
-        g["avg_session_min"] / 10.0,
-        math.log(age),
-        len(nz) / 14.0,
-        math.log(max(1.0, max(d) / max(1.0, med7))),
-        math.log(clip(med3 / max(1.0, med_prev), 0.1, 10.0)),
-        young,
-        young * math.log10(d[-1] + 1),
-        math.log10(max(1.0, med7 * 30.0 / need)),
-        plat,
-        resid_std,
-        math.log(clip(d[-1] / max(1.0, med7), 0.2, 5.0)),
-        young * math.log10(mean_nz + 1),
-        up_frac,
-        bnz * fav_c * 10.0,
-        trend,
-        1.0 if len(nz) == 1 else 0.0,
-        young * trend,
-        declining,
-        math.log10(first_nz + 1),
-        math.log10(med7 + 1) - case_med7,
-        math.log10(d[-1] + 1) - case_last,
+        math.log1p(visits),                    # log_visits
+        math.log1p(safe_need),                 # log_need
+        fav_share,                             # fav_share
+        sess,                                  # sess
+        math.log1p(age),                       # log_age
+        float(age),                            # age
+        math.log1p(last1),                     # last1
+        math.log1p(last3),                     # last3
+        math.log1p(last7),                     # last7
+        math.log1p(mean_all),                  # mean14
+        math.log1p(med3),                      # med3
+        math.log1p(med5),                      # med5
+        ratio,                                 # ratio_l7f7
+        math.log(max(ratio, 1e-3)),            # log_ratio_l7f7
+        last3 / max(first7, 1e-9),             # ratio_l3f7
+        last1 / max(mean_all, 1e-9),           # ratio_l1m
+        slope,                                 # slope
+        slope,                                 # slope7 (same trend)
+        max(daily) / max(mean_all, 1e-9) if daily else 0.0,  # spike
+        _std(daily) / max(mean_all, 1e-9),     # cv
+        nz / max(n, 1),                        # nz_frac
+        last1 / safe_need,                     # last1_div_need
+        last7 * 30.0 / safe_need,              # last7_div_need
+        last3 * 30.0 / safe_need,              # last3_div_need
+        med3 * 30.0 / safe_need,               # med3_div_need
+        visits / safe_need,                    # visits_div_need
+        math.log1p(last7) * max(math.log(max(ratio, 1e-3)), -2.0),  # growth_x_level
+        sess * fav_share,                      # sess_x_fav
+        math.log1p(last7) * fav_share,         # log_last7_x_fav
+        1.0 if age <= 14 else 0.0,             # new_launch
+        float(nz),                             # days_active
     ]
 
 
-def logistic_p(feats):
-    z = W[-1]
+def _logit_prob(feats):
+    z = B
     for w, mu, sd, x in zip(W, MU, SD, feats):
         z += w * (x - mu) / sd
-    if z > 30:
-        return 1.0
-    if z < -30:
-        return 0.0
+    z = max(min(z, 30.0), -30.0)
     return 1.0 / (1.0 + math.exp(-z))
 
 
-def structural_score(g):
-    """log(projected 30-day visits / visits still needed)."""
-    d = g["daily_visits"]
-    nz = [v for v in d if v > 0]
-    if not nz:
-        return -99.0
-    med7 = statistics.median(d[-7:])
-    mean_nz = sum(nz) / len(nz)
-    level = med7 if med7 > 0 else mean_nz
-    bnz, _, _ = nonzero_fit(d)
-    b = clip(bnz, -0.05, 0.15)
-    if g["days_since_release"] <= 4:
-        trend = math.log(clip(nz[-1] / max(1, nz[0]), 0.5, 3.0))
-        if len(nz) == 1:
-            b = max(b, 0.0)
-        else:
-            b = clip(trend / max(1, len(nz) - 1), -0.05, 0.15)
-        level = mean_nz
-    fav = g["favorites"] / g["visits"] if g["visits"] > 0 else 0.0
-    sess = g["avg_session_min"]
-    q = (clip(fav, 0.01, 0.15) / 0.05) ** 0.3 * (clip(sess, 5, 30) / 13.0) ** 0.3
-    q = clip(q, 0.6, 1.8)
-    proj = geo_sum(level, b * 0.8) * q
-    need = 100000 - g["visits"]
-    return math.log(max(1.0, proj) / need)
+def _projected(game, daily, visits):
+    """Structural 30-day projection: recent level x capped growth, quality-boosted."""
+    last7 = _mean(daily[-7:])
+    first7 = _mean(daily[:7]) if len(daily) >= 7 else _mean(daily)
+    ratio = last7 / max(first7, 1e-9)
+    growth = ratio ** (1.0 / 7.0) - 1.0
+    growth = max(min(growth, 0.10), -0.03)
+    future = 0.0
+    level = last7
+    for t in range(1, 31):
+        future += level * (1.0 + growth) ** t
+    fav_share = game.get("favorites", 0) / max(visits, 1)
+    sess = float(game.get("avg_session_min", 0) or 0)
+    quality = 0.8 + 2.0 * fav_share + 0.02 * sess
+    quality = max(min(quality, 1.5), 0.75)
+    return visits + future * quality
 
 
-def percentile_ranks(values):
-    """Each value's rank among the values, scaled to [0, 1]."""
-    n = len(values)
-    if n <= 1:
-        return [0.0] * n
-    order = sorted(range(n), key=lambda i: values[i])
-    ranks = [0.0] * n
-    for rank, i in enumerate(order):
-        ranks[i] = rank / (n - 1)
+def _pct_rank(values):
+    """Deterministic percentile ranks: (rank + 0.5) / n, ties broken by order."""
+    order = sorted(range(len(values)), key=lambda i: values[i])
+    ranks = [0.0] * len(values)
+    for r, i in enumerate(order):
+        ranks[i] = (r + 0.5) / len(values)
     return ranks
 
 
-def rank_snapshot(snap):
-    games = snap.get("games", [])
-    eligible = [g for g in games if g["visits"] < 25000]
+def _week_ratio(games):
+    """Median over every game of (mean last 7 days) / (mean first 7 days)."""
+    ratios = []
+    for game in games:
+        daily = [float(v) for v in game.get("daily_visits", [])]
+        if not daily:
+            continue
+        first7 = _mean(daily[:7]) if len(daily) >= 7 else _mean(daily)
+        last7 = _mean(daily[-7:])
+        ratios.append(last7 / max(first7, 1e-9))
+    return _median(ratios)
+
+
+def rank_games(snapshot):
+    games = snapshot.get("games", []) or []
+    eligible = []
+    for game in games:
+        visits = game.get("visits", 0)
+        if visits is None or visits >= ELIGIBLE_BELOW:
+            continue
+        daily = [float(v) for v in game.get("daily_visits", [])]
+        if not daily:
+            daily = [0.0]
+        eligible.append((game, daily, visits))
     if not eligible:
         return []
-    # Platform drift: total last-7 vs first-7 daily visits, all games.
-    tot_first = sum(sum(g["daily_visits"][:7]) for g in games)
-    tot_last = sum(sum(g["daily_visits"][-7:]) for g in games)
-    plat = math.log(tot_last / tot_first) if tot_first > 0 else 0.0
-    # Median per-game recent growth: the week-kind signal.
-    ratios = []
-    for g in eligible:
-        d = g["daily_visits"]
-        f7 = sum(d[:7]) / 7.0
-        l7 = sum(d[-7:]) / 7.0
-        if f7 > 0:
-            ratios.append(l7 / f7)
-    med_ratio = statistics.median(ratios) if ratios else 0.0
-    if med_ratio < GATE:
-        return []
-    if med_ratio < BAND_QUIET:
-        cap = CAP_QUIET
-    elif med_ratio < BAND_NORMAL:
-        cap = CAP_NORMAL
-    else:
-        cap = CAP_VIRAL
-    case_med7 = statistics.median(
-        [math.log10(statistics.median(g["daily_visits"][-7:]) + 1) for g in eligible]
-    )
-    case_last = statistics.median(
-        [math.log10(g["daily_visits"][-1] + 1) for g in eligible]
-    )
+
     probs = []
-    structs = []
-    for g in eligible:
-        feats = game_features(g, plat, case_med7, case_last)
-        probs.append(logistic_p(feats))
-        structs.append(structural_score(g))
-    pr = percentile_ranks(probs)
-    sr = percentile_ranks(structs)
-    blended = sorted(
-        ((ALPHA * p + (1.0 - ALPHA) * s, g["id"])
-         for p, s, g in zip(pr, sr, eligible)),
-        reverse=True,
-    )
-    return [gid for _, gid in blended[:cap]]
+    projected = []
+    for game, daily, visits in eligible:
+        probs.append(_logit_prob(_features(game, daily, visits)))
+        projected.append(_projected(game, daily, visits))
+
+    rp = _pct_rank(probs)
+    rs = _pct_rank([math.log(max(p, 1.0)) for p in projected])
+    scored = []
+    for (game, _daily, _visits), a, b in zip(eligible, rp, rs):
+        scored.append((LOGIT_WEIGHT * a + (1.0 - LOGIT_WEIGHT) * b, game["id"]))
+    # Highest blend first; id breaks ties so output is byte-identical on repeats.
+    scored.sort(key=lambda t: (-t[0], t[1]))
+
+    wr = _week_ratio(games)
+    if wr < 0.95:
+        k = 0
+    elif wr < 1.02:
+        k = 3
+    elif wr < 1.20:
+        k = 7
+    else:
+        k = 10
+    return [gid for _s, gid in scored[:k]]
 
 
-def resolve_paths(argv):
-    """Input/output paths: argv paths, --input/--output flags, else the
-    /input + /output convention (single *.in file)."""
-    inp = out = None
-    args = list(argv[1:])
-    if "--input" in args:
-        inp = args[args.index("--input") + 1]
-    if "--output" in args:
-        out = args[args.index("--output") + 1]
-    rest = [a for a in args if not a.startswith("--")]
-    if inp is None and rest:
-        inp = rest[0]
-    if out is None and len(rest) > 1:
-        out = rest[1]
+def _resolve_paths(argv):
+    """Input/output paths: argv paths, --input/--output flags, else /input scan."""
+    inp = None
+    outp = None
+    positional = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--input" and i + 1 < len(argv):
+            inp = argv[i + 1]
+            i += 2
+        elif a.startswith("--input="):
+            inp = a[len("--input="):]
+            i += 1
+        elif a == "--output" and i + 1 < len(argv):
+            outp = argv[i + 1]
+            i += 2
+        elif a.startswith("--output="):
+            outp = a[len("--output="):]
+            i += 1
+        elif a.startswith("-"):
+            i += 1
+        else:
+            positional.append(a)
+            i += 1
+    if inp is None and len(positional) >= 1:
+        inp = positional[0]
+    if outp is None and len(positional) >= 2:
+        outp = positional[1]
     if inp is None:
-        ins = sorted(f for f in os.listdir("/input") if f.endswith(".in"))
-        if not ins:
-            raise SystemExit("no input file found in /input")
-        inp = os.path.join("/input", ins[0])
-    if out is None:
-        base = os.path.basename(inp)
-        stem = base[:-3] if base.endswith(".in") else base
-        os.makedirs("/output", exist_ok=True)
-        out = os.path.join("/output", stem + ".out")
-    return inp, out
+        for base in ("/input", "input"):
+            if os.path.isdir(base):
+                ins = sorted(f for f in os.listdir(base) if f.endswith(".in"))
+                if ins:
+                    inp = os.path.join(base, ins[0])
+                    break
+    if inp is not None and outp is None:
+        stem = os.path.splitext(os.path.basename(inp))[0]
+        for base in ("/output", "output"):
+            parent = os.path.dirname(base)
+            if os.path.isdir("/output") or base == "output":
+                outp = os.path.join(base, stem + ".out")
+                break
+        else:
+            outp = os.path.join("/output", stem + ".out")
+    if inp is None:
+        raise SystemExit("no input snapshot given (pass a path or --input)")
+    if outp is None:
+        outp = os.path.splitext(inp)[0] + ".out"
+    return inp, outp
 
 
 def main(argv):
-    inp, out = resolve_paths(argv)
+    inp, outp = _resolve_paths(argv)
     with open(inp, "r", encoding="utf-8-sig") as fh:
-        snap = json.load(fh)
-    ranked = rank_snapshot(snap)
-    parent = os.path.dirname(out)
+        snapshot = json.load(fh)
+    ranked = rank_games(snapshot)
+    parent = os.path.dirname(outp)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(out, "w", encoding="utf-8") as fh:
-        json.dump({"ranked": ranked}, fh)
-        fh.write("\n")
-    return 0
+    with open(outp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"ranked": ranked}) + "\n")
 
 
 if __name__ == "__main__":
-    sys.exit(main(sys.argv))
+    main(sys.argv[1:])
